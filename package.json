@@ -1,0 +1,8 @@
+{
+  "name": "crypto-price-alert",
+  "private": true,
+  "description": "An n8n workflow that sends crypto price alerts to Telegram, with a checked AI summary",
+  "scripts": { "start": "./start-n8n.sh", "test": "node test.mjs", "build": "node build.mjs" },
+  "engines": { "node": ">=24" },
+  "dependencies": { "n8n": "2.50.21" }
+}

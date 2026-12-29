@@ -1,0 +1,312 @@
+{
+  "id": "cryptoPriceAlert1",
+  "name": "Crypto Price Alert",
+  "nodes": [
+    {
+      "id": "every-minutes",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "run-by-hand",
+      "name": "Run by hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        480
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "settings",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "s1",
+              "name": "coins",
+              "type": "string",
+              "value": "bitcoin,ethereum,solana"
+            },
+            {
+              "id": "s2",
+              "name": "limitPercent",
+              "type": "number",
+              "value": 3
+            },
+            {
+              "id": "s3",
+              "name": "priceUrl",
+              "type": "string",
+              "value": "https://api.coingecko.com/api/v3/simple/price"
+            },
+            {
+              "id": "s4",
+              "name": "chatId",
+              "type": "string",
+              "value": ""
+            },
+            {
+              "id": "s5",
+              "name": "aiUrl",
+              "type": "string",
+              "value": "https://api.groq.com/openai/v1/chat/completions"
+            },
+            {
+              "id": "s6",
+              "name": "aiModel",
+              "type": "string",
+              "value": "openai/gpt-oss-20b"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "get-prices",
+      "name": "Get prices",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "url": "={{ $json.priceUrl }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "ids",
+              "value": "={{ $json.coins }}"
+            },
+            {
+              "name": "vs_currencies",
+              "value": "usd"
+            },
+            {
+              "name": "include_24hr_change",
+              "value": "true"
+            },
+            {
+              "name": "include_last_updated_at",
+              "value": "true"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "find-big-moves",
+      "name": "Find big moves",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Compares each price with the last one we alerted on, so the same move is never sent twice.\n// The saved prices only persist when the workflow is switched on (n8n does not keep them for runs by hand).\nconst settings = $('Settings').first().json;\nconst limit = Number(settings.limitPercent);\nif (!(limit > 0)) throw new Error('limitPercent must be more than 0');\nconst prices = $input.first().json;\nconst coins = settings.coins.split(',').map(c => c.trim()).filter(Boolean);\n\n// Run by hand: show the prices right now, and leave the saved ones alone.\nif ($('Run by hand').isExecuted) {\n  return coins.filter(c => prices[c]?.usd > 0).map(c => ({ json: { coin: c, now: prices[c].usd, day: prices[c].usd_24h_change ?? null } }));\n}\n\nconst saved = $getWorkflowStaticData('global');\nsaved.base = saved.base || {};\n\nconst moves = [];\nfor (const coin of coins) {\n  const now = prices[coin]?.usd;\n  if (typeof now !== 'number' || now <= 0) continue; // missing or bad price: skip, never guess\n  const before = saved.base[coin];\n  if (before === undefined) { saved.base[coin] = now; continue; } // first look: remember it, no alert\n  const percent = (now - before) / before * 100;\n  if (Math.abs(percent) >= limit) {\n    moves.push({ json: { coin, before, now, percent: Math.round(percent * 100) / 100, day: prices[coin].usd_24h_change ?? null } });\n    saved.base[coin] = now;\n  }\n}\nreturn moves;\n"
+      }
+    },
+    {
+      "id": "write-message",
+      "name": "Write message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Puts all the big moves from one check into a single message.\nconst money = n => '$' + n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 6 : 2 });\nconst items = $input.all();\nif (!items.length) return [];\nconst snapshot = items[0].json.before === undefined; // from a run by hand\nconst lines = items.map(({ json: m }) => {\n  const name = m.coin[0].toUpperCase() + m.coin.slice(1);\n  const day = m.day === null ? '' : ` (24h: ${m.day >= 0 ? '+' : ''}${m.day.toFixed(1)}%)`;\n  if (snapshot) return `${name}: ${money(m.now)}${day}`;\n  return `${m.percent > 0 ? '🟢' : '🔴'} ${name} ${m.percent > 0 ? 'up' : 'down'} ${Math.abs(m.percent).toFixed(1)}%: ${money(m.before)} → ${money(m.now)}${day}`;\n});\n// Facts for the AI step: these lines, plus the 24h change of every coin so it can compare them.\nconst all = $('Get prices').first().json;\nconst days = $('Settings').first().json.coins.split(',').map(c => c.trim()).filter(c => typeof all[c]?.usd_24h_change === 'number')\n  .map(c => `${c[0].toUpperCase() + c.slice(1)} 24h change: ${all[c].usd_24h_change >= 0 ? '+' : ''}${all[c].usd_24h_change.toFixed(1)}%`);\nconst facts = [...lines, ...days].join('\\n');\nreturn [{ json: { facts, message: `${snapshot ? 'Prices now' : 'Price alert'}\\n\\n${lines.join('\\n')}\\n\\nPrices from CoinGecko. Information only, not financial advice.` } }];\n"
+      }
+    },
+    {
+      "id": "ask-ai",
+      "name": "Ask AI",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Settings').first().json.aiUrl }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "groqApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $('Settings').first().json.aiModel, temperature: 0.2, max_completion_tokens: 600, reasoning_effort: 'low', messages: [{ role: 'system', content: \"You describe crypto prices for a Telegram message. Reply with one or two short plain sentences, at most 40 words, comparing the coins. Use only the numbers you are given and copy them exactly. Never give reasons, news, predictions or advice. No headings, lists or emojis.\" }, { role: 'user', content: $json.facts }] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "add-summary",
+      "name": "Add summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Adds the AI's sentence to the message, but only if it sticks to the numbers. Otherwise the normal message goes out.\nconst { message, facts } = $('Write message').first().json;\nconst answer = $input.first().json?.choices?.[0]?.message?.content;\nconst text = typeof answer === 'string' ? answer.replace(/[*_`#]/g, '').replace(/\\s+/g, ' ').trim() : '';\nconst numbers = s => (s.match(/\\d[\\d,]*(?:\\.\\d+)?/g) || []).map(n => n.replace(/,/g, '').replace(/\\.$/, ''));\nconst known = numbers(facts).map(Number);\nconst isKnown = n => { const places = (n.split('.')[1] || '').length; return known.some(k => k.toFixed(places) === Number(n).toFixed(places)); };\nconst offTopic = /\\b(buy|sell|invest|hold|because|due to|caused|driven by|news|will|expect|predict|forecast|likely|could|should|may|might)\\b/i;\nconst ok = text.length >= 15 && text.length <= 350 && numbers(text).every(isKnown) && !offTopic.test(text);\nconst safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nreturn [{ json: { message: ok ? message.replace('\\n\\nPrices from', `\\n\\nAI summary: ${safe}\\n\\nPrices from`) : message, aiUsed: ok } }];\n"
+      }
+    },
+    {
+      "id": "send-to-telegram",
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1680,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $('Settings').first().json.chatId }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run by hand": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Get prices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get prices": {
+      "main": [
+        [
+          {
+            "node": "Find big moves",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find big moves": {
+      "main": [
+        [
+          {
+            "node": "Write message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write message": {
+      "main": [
+        [
+          {
+            "node": "Ask AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask AI": {
+      "main": [
+        [
+          {
+            "node": "Add summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add summary": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
